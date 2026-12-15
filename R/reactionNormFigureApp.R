@@ -70,12 +70,21 @@ pick_cols <- function(nms) {
   list(g = g, e = e, r = r, y = y)
 }
 
+# Default label/unit for the environment (x) axis, depending on the column
+env_defaults <- function(col) {
+  if (identical(tolower(col), "temperatureday")) {
+    list(label = "day temperature", unit = "\u00b0C")
+  } else {
+    list(label = col, unit = UNIT_DEFAULT)
+  }
+}
+
 axis_label <- function(lab, unit, fallback) {
   lab <- if (is.null(lab) || !nzchar(trimws(lab))) fallback else trimws(lab)
   if (is.null(unit) || !nzchar(trimws(unit)) || trimws(unit) == UNIT_DEFAULT) {
     lab
   } else {
-    paste0(lab, " (", trimws(unit), ")")
+    paste0(lab, " [", trimws(unit), "]")
   }
 }
 
@@ -346,15 +355,16 @@ server <- function(input, output, session) {
   })
   
   # remember whether a label was typed by the user (then never auto-change it)
-  touched <- reactiveValues(x = FALSE, y = FALSE)
-  auto    <- reactiveValues(x = NULL,  y = NULL)
+  touched <- reactiveValues(x = FALSE, y = FALSE, ux = FALSE)
+  auto    <- reactiveValues(x = NULL,  y = NULL,  ux = NULL)
   
   output$map_ui <- renderUI({
     nms <- names(raw())
     pc  <- pick_cols(nms)
-    lx <- if (isolate(touched$x)) isolate(input$lab_x) else pc$e
-    ly <- if (isolate(touched$y)) isolate(input$lab_y) else pc$y
-    ux <- isolate(input$unit_x) %||% UNIT_DEFAULT
+    ed <- env_defaults(pc$e)
+    lx <- if (isolate(touched$x))  isolate(input$lab_x)  else ed$label
+    ly <- if (isolate(touched$y))  isolate(input$lab_y)  else pc$y
+    ux <- if (isolate(touched$ux)) isolate(input$unit_x) else ed$unit
     uy <- isolate(input$unit_y) %||% UNIT_DEFAULT
     tagList(
       selectInput("col_g", "Genotype column",    nms, pc$g),
@@ -369,9 +379,14 @@ server <- function(input, output, session) {
   })
   
   observeEvent(input$col_e, {
+    ed <- env_defaults(input$col_e)
     if (!touched$x) {
-      auto$x <- input$col_e
-      updateTextInput(session, "lab_x", value = input$col_e)
+      auto$x <- ed$label
+      updateTextInput(session, "lab_x", value = ed$label)
+    }
+    if (!touched$ux) {
+      auto$ux <- ed$unit
+      updateTextInput(session, "unit_x", value = ed$unit)
     }
   })
   observeEvent(input$col_y, {
@@ -382,6 +397,9 @@ server <- function(input, output, session) {
   })
   observeEvent(input$lab_x, {
     if (!is.null(auto$x) && !identical(input$lab_x, auto$x)) touched$x <- TRUE
+  })
+  observeEvent(input$unit_x, {
+    if (!is.null(auto$ux) && !identical(input$unit_x, auto$ux)) touched$ux <- TRUE
   })
   observeEvent(input$lab_y, {
     if (!is.null(auto$y) && !identical(input$lab_y, auto$y)) touched$y <- TRUE
