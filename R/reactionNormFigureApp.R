@@ -8,6 +8,9 @@
 #    install.packages(c("shiny", "ggplot2", "lme4", "lmerTest", "car"))
 #  Run:
 #    shiny::runApp("reaction_norm_app")
+#
+#  All settings live on the "Setup" tab. They are applied (and everything is
+#  recomputed) when you switch from "Setup" to any other tab.
 # =============================================================================
 
 required <- c("shiny", "ggplot2", "lme4", "lmerTest", "car")
@@ -19,6 +22,10 @@ if (length(missing_pkgs)) {
 library(shiny)
 library(ggplot2)
 library(splines)   # ns() for the spline reaction norm
+
+`%||%` <- function(a, b) if (is.null(a)) b else a
+
+UNIT_DEFAULT <- "Fill in unit"
 
 # ---------------------------------------------------------------- helpers ----
 
@@ -43,6 +50,34 @@ guess_col <- function(nms, pattern, default) {
   if (length(i)) nms[i[1]] else nms[min(default, length(nms))]
 }
 
+# Preselect columns: exact known names first, then fall back to name patterns
+pick_cols <- function(nms) {
+  low <- tolower(nms)
+  find <- function(x) {
+    i <- match(tolower(x), low)
+    if (is.na(i)) NULL else nms[i]
+  }
+  g <- find("biologicalMaterialId") %||% guess_col(nms, "gen|line|acc|strain|clone", 1)
+  e <- find("temperatureDay")       %||% guess_col(nms, "env|temp|treat|cond|dose|light", 2)
+  r <- find("sampleId")             %||% guess_col(nms, "rep", 3)
+  tn <- match("temperaturenight", low)
+  y <- if (!is.na(tn) && tn < length(nms)) {
+    nms[tn + 1]                      # the column right after temperatureNight
+  } else {
+    guess_col(nms, "trait|pheno|value|resp|^y$", 4)
+  }
+  list(g = g, e = e, r = r, y = y)
+}
+
+axis_label <- function(lab, unit, fallback) {
+  lab <- if (is.null(lab) || !nzchar(trimws(lab))) fallback else trimws(lab)
+  if (is.null(unit) || !nzchar(trimws(unit)) || trimws(unit) == UNIT_DEFAULT) {
+    lab
+  } else {
+    paste0(lab, " (", trimws(unit), ")")
+  }
+}
+
 # format an anova-like object as a data.frame for display
 tidy_tab <- function(x) {
   df <- as.data.frame(x)
@@ -61,80 +96,116 @@ tidy_tab <- function(x) {
 }
 
 model_choices <- c(
-  "Genotype means (connect environment means)" = "means",
-  "Linear regression per genotype"             = "linear",
-  "Quadratic polynomial per genotype"          = "quad",
-  "Natural cubic spline per genotype"          = "spline",
+  "Genotype means (connect environment means)"  = "means",
+  "Linear regression per genotype"              = "linear",
+  "Quadratic polynomial per genotype"           = "quad",
+  "Natural cubic spline per genotype"           = "spline",
   "Finlay-Wilkinson (regression on env. index)" = "fw"
 )
+
+bar_choices <- c(
+  "None"                               = "none",
+  "Standard error (mean \u00b1 SE)"    = "se",
+  "25th \u2013 75th percentile"        = "25",
+  "20th \u2013 80th percentile"        = "20",
+  "15th \u2013 85th percentile"        = "15",
+  "10th \u2013 90th percentile"        = "10",
+  "5th \u2013 95th percentile"         = "5"
+)
+
+format_choices <- c("PNG" = "png", "PDF" = "pdf", "SVG" = "svg",
+                    "TIFF" = "tiff", "JPEG" = "jpeg", "EPS" = "eps")
 
 # ------------------------------------------------------------------- UI -----
 
 ui <- fluidPage(
   titlePanel("Reaction Norm Explorer"),
-  sidebarLayout(
-    sidebarPanel(
-      width = 4,
-      
-      h4("1. Data"),
-      checkboxInput("use_example", "Use simulated example data", TRUE),
-      fileInput("file", "Or upload a CSV file (long format)", accept = c(".csv", ".txt")),
-      radioButtons("sep", "Separator", c("Comma" = ",", "Semicolon" = ";", "Tab" = "\t"),
-                   inline = TRUE),
-      uiOutput("map_ui"),
-      checkboxInput("env_numeric", "Environment is a quantitative variable", TRUE),
-      
-      hr(),
-      h4("2. Elements of the graph"),
-      checkboxInput("show_reps",  "Individual replicates", TRUE),
-      checkboxInput("show_means", "Genotype means per environment (\u00b1 SE)", TRUE),
-      conditionalPanel("input.show_means",
-                       checkboxInput("show_se", "Draw SE bars", TRUE),
-                       checkboxInput("show_mean_line", "Connect means (dotted line)", FALSE)),
-      checkboxInput("show_rn", "Calculated reaction norm", TRUE),
-      
-      conditionalPanel("input.show_rn",
-                       selectInput("model", "Model used for the reaction norm", model_choices),
-                       conditionalPanel("input.model == 'spline'",
-                                        sliderInput("spline_df", "Spline degrees of freedom", 2, 6, 3, step = 1)),
-                       checkboxInput("show_ci", "Confidence band (fixed-effects fit only)", FALSE),
-                       conditionalPanel("input.show_ci",
-                                        sliderInput("ci_level", "Confidence level", 0.80, 0.99, 0.95, step = 0.01))
-      ),
-      
-      hr(),
-      h4("3. Genotype \u00d7 environment effect"),
-      radioButtons("gxe", NULL,
-                   c("Fixed  (lm: trait ~ G * E)"               = "fixed",
-                     "Random (lmer: genotype & G\u00d7E random)" = "random")),
-      conditionalPanel("input.gxe == 'fixed'",
-                       radioButtons("aov_type", "Sums of squares", c("I", "II", "III"),
-                                    selected = "II", inline = TRUE)),
-      helpText("Fixed: the genotypes are the specific entities of interest; each ",
-               "reaction norm is estimated independently. Random: genotypes are a ",
-               "sample from a population; reaction norms are BLUPs shrunk toward ",
-               "the population mean."),
-      
-      hr(),
-      h4("4. Display"),
-      uiOutput("geno_ui"),
-      checkboxInput("facet", "One panel per genotype", FALSE),
-      checkboxInput("legend", "Show legend", TRUE),
-      sliderInput("jitter", "Horizontal jitter of replicates", 0, 0.05, 0.01, step = 0.005),
-      downloadButton("dl_plot", "Download plot (PNG)")
+  tabsetPanel(
+    id = "tabs", selected = "Setup",
+    
+    # ------------------------------------------------------------- Setup ----
+    tabPanel("Setup", value = "Setup", br(),
+             p(em("Adjust all settings here. Switching to another tab applies them ",
+                  "and recomputes all results.")),
+             fluidRow(
+               column(4,
+                      h4("1. Data"),
+                      checkboxInput("use_example", "Use simulated example data", TRUE),
+                      fileInput("file", "Data file (all file types allowed)"),
+                      radioButtons("sep", "Separator",
+                                   c("Tab" = "\t", "Comma" = ",", "Semicolon" = ";"),
+                                   selected = "\t", inline = TRUE),
+                      uiOutput("map_ui"),
+                      checkboxInput("env_numeric", "Environment is a quantitative variable", TRUE)
+               ),
+               column(4,
+                      h4("2. Elements of the graph"),
+                      checkboxInput("show_reps",  "Individual replicates", TRUE),
+                      sliderInput("jitter", "Horizontal jitter of replicates", 0, 0.05, 0.01, step = 0.005),
+                      checkboxInput("show_means", "Genotype means per environment", TRUE),
+                      conditionalPanel("input.show_means",
+                                       selectInput("bar_type", "Bars around the means", bar_choices, selected = "25"),
+                                       checkboxInput("show_mean_line", "Connect means (dotted line)", FALSE)),
+                      checkboxInput("show_rn", "Calculated reaction norm", TRUE),
+                      conditionalPanel("input.show_rn",
+                                       selectInput("model", "Model used for the reaction norm", model_choices),
+                                       conditionalPanel("input.model == 'spline'",
+                                                        sliderInput("spline_df", "Spline degrees of freedom", 2, 6, 3, step = 1)),
+                                       checkboxInput("show_ci", "Confidence band (fixed-effects fit only)", FALSE),
+                                       conditionalPanel("input.show_ci",
+                                                        sliderInput("ci_level", "Confidence level", 0.80, 0.99, 0.95, step = 0.01)))
+               ),
+               column(4,
+                      h4("3. Genotype \u00d7 environment effect"),
+                      radioButtons("gxe", NULL,
+                                   c("Fixed  (lm: trait ~ G * E)"               = "fixed",
+                                     "Random (lmer: genotype & G\u00d7E random)" = "random")),
+                      conditionalPanel("input.gxe == 'fixed'",
+                                       radioButtons("aov_type", "Sums of squares", c("I", "II", "III"),
+                                                    selected = "II", inline = TRUE)),
+                      helpText("Fixed: the genotypes are the specific entities of interest; each ",
+                               "reaction norm is estimated independently. Random: genotypes are a ",
+                               "sample from a population; reaction norms are BLUPs shrunk toward ",
+                               "the population mean."),
+                      hr(),
+                      h4("4. Display"),
+                      selectizeInput("genos", "Genotypes shown", choices = NULL, multiple = TRUE),
+                      actionButton("reload_genos", "Reload genotype list"),
+                      br(), br(),
+                      checkboxInput("facet",  "One panel per genotype", FALSE),
+                      checkboxInput("legend", "Show legend (untick to deactivate)", TRUE)
+               )
+             )
     ),
     
-    mainPanel(
-      width = 8,
-      tabsetPanel(
-        tabPanel("Reaction norms", br(), plotOutput("plot", height = "560px")),
-        tabPanel("ANOVA", br(), uiOutput("aov_ui")),
-        tabPanel("Model details", br(),
-                 verbatimTextOutput("model_formula"),
-                 verbatimTextOutput("model_summary")),
-        tabPanel("Data", br(), tableOutput("data_head"))
-      )
-    )
+    # ------------------------------------------------- Reaction norms -------
+    tabPanel("Reaction norms", value = "Reaction norms", br(),
+             plotOutput("plot", height = "560px"),
+             br(),
+             wellPanel(
+               fluidRow(
+                 column(3, selectInput("img_fmt", "Image format", format_choices, "png")),
+                 column(2, numericInput("img_w", "Width (in)",  9,   min = 2, max = 40)),
+                 column(2, numericInput("img_h", "Height (in)", 6.5, min = 2, max = 40)),
+                 column(2, numericInput("img_dpi", "Resolution (dpi)", 300, min = 72, max = 1200)),
+                 column(3, br(), downloadButton("dl_plot", "Download plot"))
+               ),
+               helpText("Resolution applies to raster formats (PNG, TIFF, JPEG).")
+             ),
+             h4("Settings used for this graph"),
+             verbatimTextOutput("settings_txt")
+    ),
+    
+    # ------------------------------------------------------------ ANOVA -----
+    tabPanel("ANOVA", value = "ANOVA", br(), uiOutput("aov_ui")),
+    
+    # ---------------------------------------------------- Model details -----
+    tabPanel("Model details", value = "Model details", br(),
+             verbatimTextOutput("model_formula"),
+             verbatimTextOutput("model_summary")),
+    
+    # ------------------------------------------------------------- Data -----
+    tabPanel("Data", value = "Data", br(), tableOutput("data_head"))
   )
 )
 
@@ -142,48 +213,121 @@ ui <- fluidPage(
 
 server <- function(input, output, session) {
   
-  # ---- raw data --------------------------------------------------------
+  # =========================================================================
+  #  Live part (Setup tab): reading data, column mapping, labels
+  # =========================================================================
   observeEvent(input$file, updateCheckboxInput(session, "use_example", value = FALSE))
   
   raw <- reactive({
     if (isTRUE(input$use_example) || is.null(input$file)) {
       simulate_example()
     } else {
-      read.csv(input$file$datapath, sep = input$sep, stringsAsFactors = FALSE)
+      read.csv(input$file$datapath, sep = input$sep, stringsAsFactors = FALSE,
+               check.names = FALSE)
     }
   })
   
+  # remember whether a label was typed by the user (then never auto-change it)
+  touched <- reactiveValues(x = FALSE, y = FALSE)
+  auto    <- reactiveValues(x = NULL,  y = NULL)
+  
   output$map_ui <- renderUI({
     nms <- names(raw())
+    pc  <- pick_cols(nms)
+    lx <- if (isolate(touched$x)) isolate(input$lab_x) else pc$e
+    ly <- if (isolate(touched$y)) isolate(input$lab_y) else pc$y
+    ux <- isolate(input$unit_x) %||% UNIT_DEFAULT
+    uy <- isolate(input$unit_y) %||% UNIT_DEFAULT
     tagList(
-      selectInput("col_g", "Genotype column",    nms, guess_col(nms, "gen|line|acc|strain|clone", 1)),
-      selectInput("col_e", "Environment column", nms, guess_col(nms, "env|temp|treat|cond|dose|light", 2)),
-      selectInput("col_r", "Replicate column",   nms, guess_col(nms, "rep", 3)),
-      selectInput("col_y", "Trait column",       nms, guess_col(nms, "trait|pheno|value|resp|^y$", 4))
+      selectInput("col_g", "Genotype column",    nms, pc$g),
+      selectInput("col_e", "Environment column", nms, pc$e),
+      textInput("lab_x", "Printed axis label (x axis)", lx),
+      textInput("unit_x", "Unit of x axis", ux),
+      selectInput("col_r", "Replicate column",   nms, pc$r),
+      selectInput("col_y", "Trait column",       nms, pc$y),
+      textInput("lab_y", "Printed axis label (y axis)", ly),
+      textInput("unit_y", "Unit of y axis", uy)
     )
+  })
+  
+  observeEvent(input$col_e, {
+    if (!touched$x) {
+      auto$x <- input$col_e
+      updateTextInput(session, "lab_x", value = input$col_e)
+    }
+  })
+  observeEvent(input$col_y, {
+    if (!touched$y) {
+      auto$y <- input$col_y
+      updateTextInput(session, "lab_y", value = input$col_y)
+    }
+  })
+  observeEvent(input$lab_x, {
+    if (!is.null(auto$x) && !identical(input$lab_x, auto$x)) touched$x <- TRUE
+  })
+  observeEvent(input$lab_y, {
+    if (!is.null(auto$y) && !identical(input$lab_y, auto$y)) touched$y <- TRUE
   })
   
   observeEvent(input$col_e, {
     updateCheckboxInput(session, "env_numeric", value = is.numeric(raw()[[input$col_e]]))
   })
   
+  # genotype list (live) + reload button
+  geno_levels <- reactive({
+    req(input$col_g)
+    r <- raw(); req(input$col_g %in% names(r))
+    lv <- unique(as.character(r[[input$col_g]]))
+    lv[!is.na(lv)]
+  })
+  observeEvent(list(geno_levels(), input$reload_genos), {
+    lv <- geno_levels()
+    updateSelectizeInput(session, "genos", choices = lv, selected = lv)
+  })
+  
+  # =========================================================================
+  #  Applying the setup: snapshot of ALL settings when leaving the Setup tab
+  # =========================================================================
+  cfg <- reactiveVal(NULL)
+  prev_tab <- reactiveVal("Setup")
+  
+  observeEvent(input$tabs, {
+    if (prev_tab() == "Setup" && input$tabs != "Setup") {
+      s <- isolate(reactiveValuesToList(input))
+      s$raw <- isolate(raw())
+      cfg(s)
+    }
+    prev_tab(input$tabs)
+  })
+  
+  conf <- function() {
+    validate(need(!is.null(cfg()),
+                  "Please set up the analysis on the 'Setup' tab first, then switch to this tab."))
+    cfg()
+  }
+  
+  # =========================================================================
+  #  Everything below only uses the applied settings (conf())
+  # =========================================================================
+  
   # ---- standardised data ----------------------------------------------
   # G = genotype factor, E = numeric environment position, Ef = environment factor
   dat <- reactive({
-    req(input$col_g, input$col_e, input$col_r, input$col_y)
-    cols <- c(input$col_g, input$col_e, input$col_r, input$col_y)
+    C <- conf()
+    validate(need(!is.null(C$col_g), "Please select the data columns on the Setup tab."))
+    cols <- c(C$col_g, C$col_e, C$col_r, C$col_y)
     validate(need(!anyDuplicated(cols), "Please map four different columns."))
-    r <- raw()
-    d <- data.frame(G = as.character(r[[input$col_g]]),
-                    E_raw = r[[input$col_e]],
-                    R = r[[input$col_r]],
-                    y = suppressWarnings(as.numeric(r[[input$col_y]])),
+    r <- C$raw
+    d <- data.frame(G = as.character(r[[C$col_g]]),
+                    E_raw = r[[C$col_e]],
+                    R = r[[C$col_r]],
+                    y = suppressWarnings(as.numeric(r[[C$col_y]])),
                     stringsAsFactors = FALSE)
     d <- d[complete.cases(d), ]
     validate(need(nrow(d) > 0, "No complete rows. Is the trait column numeric?"))
     
     labels <- NULL
-    if (isTRUE(input$env_numeric)) {
+    if (isTRUE(C$env_numeric)) {
       E <- suppressWarnings(as.numeric(d$E_raw))
       validate(need(!anyNA(E), "Environment column is not numeric: untick the quantitative option."))
       d$E <- E
@@ -198,23 +342,18 @@ server <- function(input, output, session) {
     d
   })
   
-  output$geno_ui <- renderUI({
-    lv <- levels(dat()$G)
-    selectizeInput("genos", "Genotypes shown", lv, selected = lv, multiple = TRUE)
-  })
-  
   # ---- model fitting ---------------------------------------------------
   mod <- reactive({
-    d <- dat(); m <- input$model; gxe <- input$gxe
+    C <- conf(); d <- dat(); m <- C$model; gxe <- C$gxe
     nG <- nlevels(d$G); nE <- nlevels(d$Ef)
     validate(
       need(nG >= 2, "Need at least two genotypes."),
       need(nE >= 2, "Need at least two environments."),
-      need(isTRUE(input$env_numeric) || m == "means",
+      need(isTRUE(C$env_numeric) || m == "means",
            "Regression-type models need a quantitative environment. Choose 'Genotype means' or tick the quantitative option."),
       need(!(gxe == "random" && m == "fw"),
            "Finlay-Wilkinson is only available with fixed G\u00d7E."),
-      need(nE >= switch(m, means = 2, linear = 2, quad = 3, spline = input$spline_df + 1, fw = 2),
+      need(nE >= switch(m, means = 2, linear = 2, quad = 3, spline = C$spline_df + 1, fw = 2),
            "Too few environments for this model.")
     )
     
@@ -224,7 +363,7 @@ server <- function(input, output, session) {
                    means  = "Ef",
                    linear = "E",
                    quad   = "poly(E, 2)",
-                   spline = sprintf("ns(E, df = %d)", input$spline_df),
+                   spline = sprintf("ns(E, df = %d)", C$spline_df),
                    fw     = NA_character_)
     
     # build the model formula as a string first
@@ -244,7 +383,7 @@ server <- function(input, output, session) {
     fml <- as.formula(fml_txt)
     
     contr <- NULL
-    if (gxe == "fixed" && input$aov_type == "III") {
+    if (gxe == "fixed" && C$aov_type == "III") {
       contr <- list(G = "contr.sum", Ef = "contr.sum")
     }
     
@@ -268,9 +407,10 @@ server <- function(input, output, session) {
   
   # ---- predictions (fitted reaction norms) -----------------------------
   preds <- reactive({
+    C <- conf()
     mm <- mod(); d <- mm$d; fit <- mm$fit; m <- mm$m
     envs <- sort(unique(d$E))
-    Eseq <- if (m %in% c("means", "fw") || !isTRUE(input$env_numeric)) {
+    Eseq <- if (m %in% c("means", "fw") || !isTRUE(C$env_numeric)) {
       envs
     } else {
       seq(min(envs), max(envs), length.out = 100)
@@ -285,7 +425,7 @@ server <- function(input, output, session) {
     if (mm$gxe == "fixed") {
       p <- suppressWarnings(predict(fit, grid, se.fit = TRUE))
       grid$fit <- p$fit
-      tc <- qt(1 - (1 - input$ci_level) / 2, p$df)
+      tc <- qt(1 - (1 - C$ci_level) / 2, p$df)
       grid$lwr <- p$fit - tc * p$se.fit
       grid$upr <- p$fit + tc * p$se.fit
     } else {
@@ -296,58 +436,146 @@ server <- function(input, output, session) {
   
   # ---- plot ------------------------------------------------------------
   plot_obj <- reactive({
-    d <- dat(); req(input$genos)
-    d <- d[d$G %in% input$genos, ]
-    validate(need(nrow(d) > 0, "No genotype selected."))
+    C <- conf()
+    d0 <- dat()
+    validate(need(length(C$genos) > 0, "No genotype selected (Setup tab)."))
+    d <- d0[d0$G %in% C$genos, ]
+    validate(need(nrow(d) > 0, "No data for the selected genotypes."))
     xr <- diff(range(d$E)); if (xr == 0) xr <- 1
     
     p <- ggplot(mapping = aes(x = E, colour = G, fill = G))
     
-    if (input$show_rn) {
-      pr <- preds(); pr <- pr[pr$G %in% input$genos, ]
-      if (input$show_ci && "lwr" %in% names(pr) && input$gxe == "fixed") {
+    if (isTRUE(C$show_rn)) {
+      pr <- preds(); pr <- pr[pr$G %in% C$genos, ]
+      if (isTRUE(C$show_ci) && "lwr" %in% names(pr) && C$gxe == "fixed") {
         p <- p + geom_ribbon(data = pr, aes(ymin = lwr, ymax = upr), alpha = 0.15, colour = NA)
       }
       p <- p + geom_line(data = pr, aes(y = fit), linewidth = 1)
     }
-    if (input$show_reps) {
+    if (isTRUE(C$show_reps)) {
       p <- p + geom_point(data = d, aes(y = y), alpha = 0.5, size = 1.8,
-                          position = position_jitter(width = input$jitter * xr, height = 0, seed = 1))
+                          position = position_jitter(width = C$jitter * xr, height = 0, seed = 1))
     }
-    if (input$show_means) {
+    if (isTRUE(C$show_means)) {
+      pct <- suppressWarnings(as.numeric(C$bar_type))
+      probs <- if (is.na(pct)) c(0.25, 0.75) else c(pct, 100 - pct) / 100
       mn <- do.call(data.frame, aggregate(y ~ G + E, data = d,
-                                          FUN = function(v) c(mean = mean(v), se = sd(v) / sqrt(length(v)))))
-      if (input$show_mean_line) {
+                                          FUN = function(v) c(mean = mean(v),
+                                                              se   = sd(v) / sqrt(length(v)),
+                                                              lo   = unname(quantile(v, probs[1])),
+                                                              hi   = unname(quantile(v, probs[2])))))
+      if (isTRUE(C$show_mean_line)) {
         p <- p + geom_line(data = mn, aes(y = y.mean), linetype = "dotted")
       }
-      if (input$show_se) {
-        p <- p + geom_errorbar(data = mn, aes(ymin = y.mean - y.se, ymax = y.mean + y.se),
-                               width = 0.02 * xr)
+      if (C$bar_type != "none") {
+        if (C$bar_type == "se") {
+          mn$ymin <- mn$y.mean - mn$y.se
+          mn$ymax <- mn$y.mean + mn$y.se
+        } else {
+          mn$ymin <- mn$y.lo
+          mn$ymax <- mn$y.hi
+        }
+        p <- p + geom_errorbar(data = mn, aes(ymin = ymin, ymax = ymax), width = 0.02 * xr)
       }
       p <- p + geom_point(data = mn, aes(y = y.mean), size = 3.5, shape = 21, colour = "black")
     }
     
-    labs_env <- attr(dat(), "env_labels")
+    labs_env <- attr(d0, "env_labels")
     if (!is.null(labs_env)) {
       p <- p + scale_x_continuous(breaks = seq_along(labs_env), labels = labs_env)
     }
-    p <- p + labs(x = input$col_e, y = input$col_y, colour = "Genotype", fill = "Genotype") +
+    p <- p +
+      labs(x = axis_label(C$lab_x, C$unit_x, C$col_e),
+           y = axis_label(C$lab_y, C$unit_y, C$col_y),
+           colour = "Genotype", fill = "Genotype") +
       theme_bw(base_size = 14)
-    if (input$facet) p <- p + facet_wrap(~G)
-    if (!input$legend || input$facet) p <- p + theme(legend.position = "none")
+    if (isTRUE(C$facet)) p <- p + facet_wrap(~G)
+    if (!isTRUE(C$legend)) p <- p + theme(legend.position = "none")
     p
   })
   
   output$plot <- renderPlot(plot_obj(), res = 110)
   
   output$dl_plot <- downloadHandler(
-    filename = function() "reaction_norms.png",
-    content  = function(file) ggsave(file, plot_obj(), width = 9, height = 6.5, dpi = 300)
+    filename = function() paste0("reaction_norms.", input$img_fmt),
+    content  = function(file) {
+      fmt <- input$img_fmt
+      dev <- if (fmt == "svg") grDevices::svg else fmt
+      ggsave(file, plot_obj(), device = dev,
+             width = input$img_w, height = input$img_h, dpi = input$img_dpi)
+    }
   )
+  
+  # ---- settings text (shown below the plot, not part of it) ------------
+  output$settings_txt <- renderText({
+    C <- conf(); d <- dat()
+    yn <- function(x) if (isTRUE(x)) "yes" else "no"
+    bar_lab <- if (C$bar_type == "none") {
+      "none"
+    } else if (C$bar_type == "se") {
+      "mean \u00b1 SE"
+    } else {
+      paste0(C$bar_type, "th \u2013 ", 100 - as.numeric(C$bar_type), "th percentile")
+    }
+    src <- if (isTRUE(C$use_example) || is.null(C$file)) {
+      "simulated example data"
+    } else {
+      sprintf("%s (separator: %s)", C$file$name,
+              switch(C$sep, "\t" = "tab", "," = "comma", ";" = "semicolon"))
+    }
+    cell <- table(d$G, d$Ef); cell <- cell[cell > 0]
+    model_txt <- tryCatch(paste(deparse(formula(mod()$fit)), collapse = " "),
+                          error = function(e) "(model could not be fitted)")
+    shown <- C$genos
+    geno_txt <- sprintf("%d of %d%s", length(shown), nlevels(d$G),
+                        if (length(shown) <= 20) paste0(": ", paste(shown, collapse = ", ")) else "")
+    
+    lines <- c(
+      "DATA",
+      sprintf("  Source:                %s", src),
+      sprintf("  Rows used:             %d  (%d genotypes, %d environments, %d\u2013%d replicates per G\u00d7E cell)",
+              nrow(d), nlevels(d$G), nlevels(d$Ef), min(cell), max(cell)),
+      sprintf("  Genotype column:       %s", C$col_g),
+      sprintf("  Environment column:    %s  (treated as %s)", C$col_e,
+              if (isTRUE(C$env_numeric)) "quantitative" else "categorical"),
+      sprintf("  Replicate column:      %s", C$col_r),
+      sprintf("  Trait column:          %s", C$col_y),
+      "",
+      "AXES",
+      sprintf("  x axis label:          %s", axis_label(C$lab_x, C$unit_x, C$col_e)),
+      sprintf("  y axis label:          %s", axis_label(C$lab_y, C$unit_y, C$col_y)),
+      "",
+      "GRAPH ELEMENTS",
+      sprintf("  Individual replicates: %s%s", yn(C$show_reps),
+              if (isTRUE(C$show_reps)) sprintf("  (jitter %.3f)", C$jitter) else ""),
+      sprintf("  Genotype means:        %s", yn(C$show_means)),
+      if (isTRUE(C$show_means)) sprintf("  Bars around means:     %s", bar_lab),
+      if (isTRUE(C$show_means)) sprintf("  Connected means:       %s", yn(C$show_mean_line)),
+      sprintf("  Reaction norm:         %s", yn(C$show_rn)),
+      if (isTRUE(C$show_rn)) sprintf("  Reaction norm model:   %s%s",
+                                     names(model_choices)[model_choices == C$model],
+                                     if (C$model == "spline") sprintf(" (df = %d)", C$spline_df) else ""),
+      if (isTRUE(C$show_rn)) sprintf("  Confidence band:       %s%s", yn(C$show_ci),
+                                     if (isTRUE(C$show_ci)) sprintf(" (level %.2f%s)", C$ci_level,
+                                                                    if (C$gxe == "random") "; not available for random G\u00d7E" else "") else ""),
+      "",
+      "GENOTYPE \u00d7 ENVIRONMENT",
+      sprintf("  G\u00d7E treated as:       %s", C$gxe),
+      if (C$gxe == "fixed") sprintf("  Sums of squares:       Type %s", C$aov_type),
+      sprintf("  Model formula:         %s", model_txt),
+      "",
+      "DISPLAY",
+      sprintf("  Genotypes shown:       %s", geno_txt),
+      sprintf("  Panel per genotype:    %s", yn(C$facet)),
+      sprintf("  Legend:                %s", yn(C$legend))
+    )
+    paste(unlist(lines), collapse = "\n")
+  })
   
   # ---- ANOVA -----------------------------------------------------------
   output$aov_ui <- renderUI({
-    if (input$gxe == "fixed") {
+    C <- conf()
+    if (C$gxe == "fixed") {
       tagList(
         h4("Fixed-effects ANOVA"),
         p("Model: ", code("trait ~ Genotype * Environment-term"),
@@ -368,9 +596,9 @@ server <- function(input, output, session) {
   })
   
   output$aov_fixed <- renderTable({
-    mm <- mod(); req(mm$gxe == "fixed")
+    C <- conf(); mm <- mod(); req(mm$gxe == "fixed")
     tab <- tryCatch(
-      if (input$aov_type == "I") stats::anova(mm$fit) else car::Anova(mm$fit, type = input$aov_type),
+      if (C$aov_type == "I") stats::anova(mm$fit) else car::Anova(mm$fit, type = C$aov_type),
       error = function(e) NULL)
     validate(need(!is.null(tab), "ANOVA could not be computed for this model/type."))
     tidy_tab(tab)
@@ -401,7 +629,7 @@ server <- function(input, output, session) {
     cat("Formula: "); print(formula(mm$fit))
   })
   output$model_summary <- renderPrint(summary(mod()$fit))
-  output$data_head <- renderTable(head(raw(), 50))
+  output$data_head <- renderTable(head(conf()$raw, 50))
 }
 
 shinyApp(ui, server)
