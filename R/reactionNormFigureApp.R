@@ -196,6 +196,15 @@ plot_frame_js <- r"---(
   function register() {
     if (window.Shiny && Shiny.addCustomMessageHandler) {
       Shiny.addCustomMessageHandler("set_ratio", function (msg) {
+        if (msg.maximize) {
+          // size fields were edited: use the largest frame (<= 70 % of the
+          // window in both directions) with the new proportions
+          var L = limits();
+          var w = Math.max(160, Math.min(L.w, L.h * msg.ratio));
+          frame.style.width  = Math.round(w) + "px";
+          frame.style.height = Math.round(w / msg.ratio) + "px";
+          return;
+        }
         var s = styleSize();
         if (Math.abs((s.w / s.h) / msg.ratio - 1) < 0.003) return;
         applyRatio(msg.ratio);
@@ -617,19 +626,28 @@ server <- function(input, output, session) {
     list(src = f, contentType = "image/png", alt = "Preview of the reaction norm plot")
   }, deleteFile = TRUE)
   
-  # width/height fields -> aspect ratio of the frame (JavaScript keeps its width)
+  # width/height fields -> the frame gets the new proportions and is enlarged
+  # to the maximum size (70 % of the window). If the field was changed by
+  # dragging the frame, the frame is left as the user made it.
+  from_drag <- reactiveVal(FALSE)
   observeEvent(list(input$img_w, input$img_h), {
     w <- input$img_w; h <- input$img_h
     req(is.numeric(w), is.numeric(h), !is.na(w), !is.na(h), w > 0, h > 0)
-    session$sendCustomMessage("set_ratio", list(ratio = w / h))
-  })
+    dragged <- from_drag()
+    from_drag(FALSE)
+    session$sendCustomMessage("set_ratio", list(ratio = w / h, maximize = !dragged))
+  }, ignoreInit = TRUE)
   
   # dragging the frame -> height field (width stays), so the proportions match
   observeEvent(input$frame_dim, {
     f <- input$frame_dim; w <- input$img_w; h <- input$img_h
     req(is.numeric(w), is.numeric(h), !is.na(w), !is.na(h), w > 0, h > 0, f$w > 0, f$h > 0)
     if (abs((f$w / f$h) / (w / h) - 1) > 0.01) {
-      updateNumericInput(session, "img_h", value = round(w * f$h / f$w, 1))
+      new_h <- round(w * f$h / f$w, 1)
+      if (!isTRUE(all.equal(new_h, h))) {
+        from_drag(TRUE)
+        updateNumericInput(session, "img_h", value = new_h)
+      }
     }
   })
   
