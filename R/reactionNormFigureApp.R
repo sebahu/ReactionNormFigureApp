@@ -298,8 +298,8 @@ ui <- fluidPage(
              )
     ),
     
-    # ------------------------------------------------- Reaction norms -------
-    tabPanel("Reaction norms", value = "Reaction norms", br(),
+    # ------------------------------------------------------- Plot ---------
+    tabPanel("Plot", value = "Plot", br(),
              helpText("Drag the lower-right corner of the frame to resize the preview. ",
                       "Its proportions always match the export size below, and on screen ",
                       "it never exceeds 70 % of the browser window."),
