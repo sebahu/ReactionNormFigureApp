@@ -218,7 +218,7 @@ server <- function(input, output, session) {
            "Too few environments for this model.")
     )
     
-    if (m == "fw") d$I <- ave(d$y, d$E) - mean(d$y)    # environmental index
+    if (m == "fw") d$Eidx <- ave(d$y, d$E) - mean(d$y)    # environmental index
     
     term <- switch(m,
                    means  = "Ef",
@@ -227,22 +227,38 @@ server <- function(input, output, session) {
                    spline = sprintf("ns(E, df = %d)", input$spline_df),
                    fw     = NA_character_)
     
+    # build the model formula as a string first
+    if (gxe == "fixed") {
+      if (m == "fw") {
+        fml_txt <- "y ~ G + G:Eidx"
+      } else {
+        fml_txt <- paste("y ~ G *", term)
+      }
+    } else {
+      if (m == "means") {
+        fml_txt <- "y ~ Ef + (1 | G) + (1 | G:Ef)"
+      } else {
+        fml_txt <- sprintf("y ~ %s + (1 + %s | G)", term, term)
+      }
+    }
+    fml <- as.formula(fml_txt)
+    
+    contr <- NULL
+    if (gxe == "fixed" && input$aov_type == "III") {
+      contr <- list(G = "contr.sum", Ef = "contr.sum")
+    }
+    
     fit <- tryCatch({
       if (gxe == "fixed") {
-        fml <- if (m == "fw") y ~ G + G:I else as.formula(paste("y ~ G *", term))
-        contr <- if (input$aov_type == "III") list(G = "contr.sum", Ef = "contr.sum") else NULL
         suppressWarnings(lm(fml, data = d, contrasts = contr))
       } else {
-        fml <- if (m == "means") {
-          y ~ Ef + (1 | G) + (1 | G:Ef)
-        } else {
-          as.formula(sprintf("y ~ %s + (1 + %s | G)", term, term))
-        }
         lmerTest::lmer(fml, data = d, REML = TRUE)
       }
     }, error = function(e) e)
     
-    validate(need(!inherits(fit, "error"), paste("Model could not be fitted:", conditionMessage(fit))))
+    if (inherits(fit, "error")) {
+      validate(need(FALSE, paste("Model could not be fitted:", conditionMessage(fit))))
+    }
     if (gxe == "fixed") {
       validate(need(df.residual(fit) > 0,
                     "No residual degrees of freedom - this model needs replicates beyond the number of parameters."))
@@ -263,8 +279,8 @@ server <- function(input, output, session) {
     grid$G  <- factor(grid$G, levels = levels(d$G))
     grid$Ef <- factor(grid$E, levels = envs)
     if (m == "fw") {
-      idx <- unique(data.frame(E = d$E, I = d$I)); idx <- idx[order(idx$E), ]
-      grid$I <- approx(idx$E, idx$I, xout = grid$E, rule = 2)$y
+      idx <- unique(data.frame(E = d$E, Eidx = d$Eidx)); idx <- idx[order(idx$E), ]
+      grid$Eidx <- approx(idx$E, idx$Eidx, xout = grid$E, rule = 2)$y
     }
     if (mm$gxe == "fixed") {
       p <- suppressWarnings(predict(fit, grid, se.fit = TRUE))
