@@ -314,9 +314,12 @@ ui <- fluidPage(
                  column(2, numericInput("img_dpi", "Resolution (dpi)", 300, min = 72, max = 1200)),
                  column(3, br(), downloadButton("dl_plot", "Download plot"))
                ),
-               helpText("Changing width or height changes the proportions of the preview only, ",
-                        "not its size on screen. Resolution applies to raster formats ",
-                        "(PNG, TIFF, JPEG).")
+               radioButtons("fix_dim", "Keep fixed when reshaping the preview by dragging",
+                            c("Width" = "w", "Height" = "h"), selected = "w", inline = TRUE),
+               helpText("Dragging the frame changes the other dimension in the fields above. ",
+                        "Changing width or height in the fields changes the proportions of the ",
+                        "preview only (it is shown as large as possible). Resolution applies ",
+                        "to raster formats (PNG, TIFF, JPEG).")
              ),
              h4("Settings used for this graph"),
              verbatimTextOutput("settings_txt")
@@ -661,10 +664,20 @@ server <- function(input, output, session) {
     f <- input$frame_dim; w <- input$img_w; h <- input$img_h
     req(is.numeric(w), is.numeric(h), !is.na(w), !is.na(h), w > 0, h > 0, f$w > 0, f$h > 0)
     if (abs((f$w / f$h) / (w / h) - 1) > 0.01) {
-      new_h <- round(w * f$h / f$w, 1)
-      if (!isTRUE(all.equal(new_h, h))) {
-        from_drag(TRUE)
-        updateNumericInput(session, "img_h", value = new_h)
+      if (identical(input$fix_dim, "h")) {
+        # height fixed -> the width field follows the frame
+        new_w <- round(h * f$w / f$h, 1)
+        if (!isTRUE(all.equal(new_w, w))) {
+          from_drag(TRUE)
+          updateNumericInput(session, "img_w", value = new_w)
+        }
+      } else {
+        # width fixed (default) -> the height field follows the frame
+        new_h <- round(w * f$h / f$w, 1)
+        if (!isTRUE(all.equal(new_h, h))) {
+          from_drag(TRUE)
+          updateNumericInput(session, "img_h", value = new_h)
+        }
       }
     }
   })
@@ -759,6 +772,7 @@ server <- function(input, output, session) {
       "",
       "EXPORT (current values)",
       sprintf("  Format:                %s", toupper(input$img_fmt)),
+      sprintf("  Fixed when dragging:   %s", if (identical(input$fix_dim, "h")) "height" else "width"),
       sprintf("  Size:                  %s \u00d7 %s cm at %s dpi", input$img_w, input$img_h, input$img_dpi)
     )
     paste(unlist(lines), collapse = "\n")
