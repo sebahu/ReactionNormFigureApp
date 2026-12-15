@@ -252,7 +252,7 @@ ui <- fluidPage(
                       sliderInput("jitter", "Horizontal jitter of replicates", 0, 0.05, 0.01, step = 0.005),
                       checkboxInput("show_means", "Genotype means per environment", TRUE),
                       conditionalPanel("input.show_means",
-                                       selectInput("bar_type", "Bars around the means", bar_choices, selected = "25"),
+                                       selectInput("bar_type", "Bars around the means", bar_choices, selected = "se"),
                                        checkboxInput("show_mean_line", "Connect means (dotted line)", FALSE)),
                       checkboxInput("show_rn", "Calculated reaction norm", TRUE),
                       conditionalPanel("input.show_rn",
