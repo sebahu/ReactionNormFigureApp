@@ -6,6 +6,7 @@
 #
 #  Install once:
 #    install.packages(c("shiny", "ggplot2", "lme4", "lmerTest", "car"))
+#    install.packages("systemfonts")   # optional: lists the installed fonts
 #  Run:
 #    shiny::runApp("reaction_norm_app")
 #
@@ -116,9 +117,107 @@ bar_choices <- c(
 format_choices <- c("PNG" = "png", "PDF" = "pdf", "SVG" = "svg",
                     "TIFF" = "tiff", "JPEG" = "jpeg", "EPS" = "eps")
 
+# ---- fonts ------------------------------------------------------------------
+# System fonts are listed with the 'systemfonts' package (optional but
+# recommended: install.packages("systemfonts")). Without it only the generic
+# families are offered.
+available_fonts <- function() {
+  fams <- character(0)
+  if (requireNamespace("systemfonts", quietly = TRUE)) {
+    fams <- tryCatch(sort(unique(systemfonts::system_fonts()$family)),
+                     error = function(e) character(0))
+  }
+  unique(c("sans", "serif", "mono", fams))
+}
+
+# Arial if available; otherwise a metric-compatible / similar sans font
+default_font <- function(fonts) {
+  for (f in c("Arial", "Helvetica", "Liberation Sans")) {
+    if (f %in% fonts) return(f)
+  }
+  "sans"
+}
+
+# Graphics device for each export format (cairo devices embed system fonts)
+device_for <- function(fmt) {
+  cairo <- isTRUE(capabilities("cairo"))
+  switch(fmt,
+         pdf = if (cairo) grDevices::cairo_pdf else "pdf",
+         eps = if (cairo) grDevices::cairo_ps  else "eps",
+         svg = grDevices::svg,
+         fmt)
+}
+
+# ---- resizable preview frame (CSS + JavaScript) ----------------------------
+plot_frame_css <- r"---(
+#plot_frame {
+  width: 640px; height: 462px;
+  min-width: 160px; min-height: 120px;
+  max-width: 70vw; max-height: 70vh;      /* never more than 70 % of the window */
+  resize: both; overflow: hidden;         /* drag the lower-right corner */
+  outline: 1px dashed #999; background: #fff;
+}
+#plot_frame .shiny-image-output, #plot_frame img {
+  width: 100% !important; height: 100% !important; display: block;
+}
+)---"
+
+plot_frame_js <- r"---(
+(function () {
+  var frame = document.getElementById("plot_frame");
+  if (!frame) return;
+  var timer = null;
+
+  function limits() { return { w: 0.7 * window.innerWidth, h: 0.7 * window.innerHeight }; }
+
+  function send() {
+    var w = frame.clientWidth, h = frame.clientHeight;
+    if (w <= 0 || h <= 0) return;                     // tab not visible
+    if (!(window.Shiny && Shiny.setInputValue)) { schedule(); return; }
+    Shiny.setInputValue("frame_dim", { w: w, h: h }, { priority: "event" });
+  }
+  function schedule() { clearTimeout(timer); timer = setTimeout(send, 250); }
+
+  function styleSize() {
+    return { w: parseFloat(frame.style.width)  || 640,
+             h: parseFloat(frame.style.height) || 462 };
+  }
+  // keep the width, change the height to the new aspect ratio (w / h),
+  // and respect the 70 % limit
+  function applyRatio(r) {
+    var s = styleSize(), L = limits();
+    var w = Math.max(160, Math.min(s.w, L.w, L.h * r));
+    frame.style.width  = Math.round(w) + "px";
+    frame.style.height = Math.round(w / r) + "px";
+  }
+
+  new ResizeObserver(schedule).observe(frame);
+
+  function register() {
+    if (window.Shiny && Shiny.addCustomMessageHandler) {
+      Shiny.addCustomMessageHandler("set_ratio", function (msg) {
+        var s = styleSize();
+        if (Math.abs((s.w / s.h) / msg.ratio - 1) < 0.003) return;
+        applyRatio(msg.ratio);
+      });
+    } else {
+      setTimeout(register, 100);
+    }
+  }
+  register();
+
+  window.addEventListener("resize", function () {
+    var s = styleSize(); applyRatio(s.w / s.h);
+  });
+})();
+)---"
+
+fonts_available <- available_fonts()
+
 # ------------------------------------------------------------------- UI -----
 
 ui <- fluidPage(
+  tags$head(tags$style(HTML(plot_frame_css))),
   titlePanel("Reaction Norm Explorer"),
   tabsetPanel(
     id = "tabs", selected = "Setup",
@@ -140,7 +239,7 @@ ui <- fluidPage(
                ),
                column(4,
                       h4("2. Elements of the graph"),
-                      checkboxInput("show_reps",  "Individual replicates", TRUE),
+                      checkboxInput("show_reps",  "Individual replicates", FALSE),
                       sliderInput("jitter", "Horizontal jitter of replicates", 0, 0.05, 0.01, step = 0.005),
                       checkboxInput("show_means", "Genotype means per environment", TRUE),
                       conditionalPanel("input.show_means",
@@ -173,24 +272,33 @@ ui <- fluidPage(
                       actionButton("reload_genos", "Reload genotype list"),
                       br(), br(),
                       checkboxInput("facet",  "One panel per genotype", FALSE),
-                      checkboxInput("legend", "Show legend (untick to deactivate)", TRUE)
+                      checkboxInput("legend", "Show legend (untick to deactivate)", TRUE),
+                      sliderInput("font_size", "Font size in plot (pt)", 6, 30, 14, step = 1),
+                      selectizeInput("font_family", "Font", choices = fonts_available,
+                                     selected = default_font(fonts_available))
                )
              )
     ),
     
     # ------------------------------------------------- Reaction norms -------
     tabPanel("Reaction norms", value = "Reaction norms", br(),
-             plotOutput("plot", height = "560px"),
+             helpText("Drag the lower-right corner of the frame to resize the preview. ",
+                      "Its proportions always match the export size below, and on screen ",
+                      "it never exceeds 70 % of the browser window."),
+             div(id = "plot_frame", imageOutput("plot_img", width = "100%", height = "100%")),
              br(),
+             verbatimTextOutput("size_info"),
              wellPanel(
                fluidRow(
-                 column(3, selectInput("img_fmt", "Image format", format_choices, "png")),
-                 column(2, numericInput("img_w", "Width (in)",  9,   min = 2, max = 40)),
-                 column(2, numericInput("img_h", "Height (in)", 6.5, min = 2, max = 40)),
+                 column(3, selectInput("img_fmt", "Image format", format_choices, "pdf")),
+                 column(2, numericInput("img_w", "Width (cm)",  23,   min = 3, max = 150, step = 0.5)),
+                 column(2, numericInput("img_h", "Height (cm)", 16.6, min = 3, max = 150, step = 0.5)),
                  column(2, numericInput("img_dpi", "Resolution (dpi)", 300, min = 72, max = 1200)),
                  column(3, br(), downloadButton("dl_plot", "Download plot"))
                ),
-               helpText("Resolution applies to raster formats (PNG, TIFF, JPEG).")
+               helpText("Changing width or height changes the proportions of the preview only, ",
+                        "not its size on screen. Resolution applies to raster formats ",
+                        "(PNG, TIFF, JPEG).")
              ),
              h4("Settings used for this graph"),
              verbatimTextOutput("settings_txt")
@@ -206,7 +314,8 @@ ui <- fluidPage(
     
     # ------------------------------------------------------------- Data -----
     tabPanel("Data", value = "Data", br(), tableOutput("data_head"))
-  )
+  ),
+  tags$script(HTML(plot_frame_js))
 )
 
 # --------------------------------------------------------------- server -----
@@ -488,20 +597,62 @@ server <- function(input, output, session) {
       labs(x = axis_label(C$lab_x, C$unit_x, C$col_e),
            y = axis_label(C$lab_y, C$unit_y, C$col_y),
            colour = "Genotype", fill = "Genotype") +
-      theme_bw(base_size = 14)
+      theme_bw(base_size = C$font_size %||% 14, base_family = C$font_family %||% "sans")
     if (isTRUE(C$facet)) p <- p + facet_wrap(~G)
     if (!isTRUE(C$legend)) p <- p + theme(legend.position = "none")
     p
   })
   
-  output$plot <- renderPlot(plot_obj(), res = 110)
+  # ---- preview: drawn with the export device at the export size ---------
+  # The image is rendered at width x height inches (so fonts and proportions
+  # are exactly those of the download) and scaled by the browser to the frame.
+  output$plot_img <- renderImage({
+    p <- plot_obj()
+    w <- input$img_w; h <- input$img_h
+    validate(need(is.numeric(w) && is.numeric(h) && !is.na(w) && !is.na(h) && w > 0 && h > 0,
+                  "Please enter a valid width and height."))
+    eff_dpi <- min(150, 2200 / (max(w, h) / 2.54))
+    f <- tempfile(fileext = ".png")
+    ggsave(f, p, device = "png", width = w, height = h, units = "cm", dpi = eff_dpi)
+    list(src = f, contentType = "image/png", alt = "Preview of the reaction norm plot")
+  }, deleteFile = TRUE)
+  
+  # width/height fields -> aspect ratio of the frame (JavaScript keeps its width)
+  observeEvent(list(input$img_w, input$img_h), {
+    w <- input$img_w; h <- input$img_h
+    req(is.numeric(w), is.numeric(h), !is.na(w), !is.na(h), w > 0, h > 0)
+    session$sendCustomMessage("set_ratio", list(ratio = w / h))
+  })
+  
+  # dragging the frame -> height field (width stays), so the proportions match
+  observeEvent(input$frame_dim, {
+    f <- input$frame_dim; w <- input$img_w; h <- input$img_h
+    req(is.numeric(w), is.numeric(h), !is.na(w), !is.na(h), w > 0, h > 0, f$w > 0, f$h > 0)
+    if (abs((f$w / f$h) / (w / h) - 1) > 0.01) {
+      updateNumericInput(session, "img_h", value = round(w * f$h / f$w, 1))
+    }
+  })
+  
+  output$size_info <- renderText({
+    f <- input$frame_dim
+    w <- input$img_w; h <- input$img_h; dpi <- input$img_dpi
+    req(is.numeric(w), is.numeric(h), is.numeric(dpi), !is.na(w), !is.na(h), !is.na(dpi))
+    scr <- if (is.null(f)) "n/a" else sprintf("%d \u00d7 %d px", round(f$w), round(f$h))
+    scale_txt <- if (is.null(f)) "" else sprintf("   (%.1f screen px per export cm)", f$w / w)
+    raster <- input$img_fmt %in% c("png", "tiff", "jpeg")
+    paste0(
+      "Plot on screen:  ", scr, scale_txt, "\n",
+      "Export size:     ", sprintf("%.1f \u00d7 %.1f cm", w, h),
+      "  =  ", sprintf("%d \u00d7 %d px at %d dpi", round(w / 2.54 * dpi), round(h / 2.54 * dpi), round(dpi)),
+      if (!raster) sprintf("\n(%s is a vector format: the pixel size only matters for raster formats.)",
+                           toupper(input$img_fmt)) else ""
+    )
+  })
   
   output$dl_plot <- downloadHandler(
     filename = function() paste0("reaction_norms.", input$img_fmt),
     content  = function(file) {
-      fmt <- input$img_fmt
-      dev <- if (fmt == "svg") grDevices::svg else fmt
-      ggsave(file, plot_obj(), device = dev,
+      ggsave(file, plot_obj(), device = device_for(input$img_fmt), units = "cm",
              width = input$img_w, height = input$img_h, dpi = input$img_dpi)
     }
   )
@@ -567,7 +718,12 @@ server <- function(input, output, session) {
       "DISPLAY",
       sprintf("  Genotypes shown:       %s", geno_txt),
       sprintf("  Panel per genotype:    %s", yn(C$facet)),
-      sprintf("  Legend:                %s", yn(C$legend))
+      sprintf("  Legend:                %s", yn(C$legend)),
+      sprintf("  Font:                  %s, %s pt", C$font_family %||% "sans", C$font_size %||% 14),
+      "",
+      "EXPORT (current values)",
+      sprintf("  Format:                %s", toupper(input$img_fmt)),
+      sprintf("  Size:                  %s \u00d7 %s cm at %s dpi", input$img_w, input$img_h, input$img_dpi)
     )
     paste(unlist(lines), collapse = "\n")
   })
